@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONF="$HOME/.csync.conf"
+CLAUDE_DIR="$HOME/.claude"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# Load config
+load_config() {
+  if [[ ! -f "$CONF" ]]; then
+    echo -e "${RED}No config found at $CONF${NC}"
+    echo "Run: csync init"
+    exit 1
+  fi
+  source "$CONF"
+  HOST="${HOST:-dev}"
+}
+
+# Build rsync args with include/exclude filters
+build_rsync_args() {
+  local args=(
+    -av --compress --update
+    --delete
+    # Always exclude
+    --exclude='.claude.json'
+    --exclude='debug/'
+    --exclude='file-history/'
+    --exclude='paste-cache/'
+    --exclude='cache/'
+    --exclude='ide/'
+    --exclude='.DS_Store'
+    --exclude='claude-devtools-notifications.json'
+  )
+
+  # For projects/: include only listed projects, exclude the rest
+  if [[ ${#PROJECTS[@]} -gt 0 ]]; then
+    args+=(--include='projects/')
+    for proj in "${PROJECTS[@]}"; do
+      # Include the project dir and everything inside it
+      args+=(--include="projects/${proj}/***")
+    done
+    # Exclude all other project dirs
+    args+=(--exclude='projects/*')
+  else
+    # No projects configured — exclude entire projects dir
+    args+=(--exclude='projects/')
+  fi
+
+  echo "${args[@]}"
+}
+
+cmd_push() {
+  load_config
+  echo -e "${CYAN}Pushing ~/.claude → ${HOST}:~/.claude${NC}"
+  echo -e "${YELLOW}Projects: ${PROJECTS[*]:-none}${NC}"
+  echo ""
+  local args
+  read -ra args <<< "$(build_rsync_args)"
+  rsync "${args[@]}" "$CLAUDE_DIR/" "${HOST}:${CLAUDE_DIR}/"
+  echo ""
+  echo -e "${GREEN}Push complete.${NC}"
+}
+
+cmd_pull() {
+  load_config
+  echo -e "${CYAN}Pulling ${HOST}:~/.claude → ~/.claude${NC}"
+  echo -e "${YELLOW}Projects: ${PROJECTS[*]:-none}${NC}"
+  echo ""
+  local args
+  read -ra args <<< "$(build_rsync_args)"
+  rsync "${args[@]}" "${HOST}:${CLAUDE_DIR}/" "$CLAUDE_DIR/"
+  echo ""
+  echo -e "${GREEN}Pull complete.${NC}"
+}
+
+cmd_status() {
+  load_config
+  echo -e "${CYAN}Dry run: what would push to ${HOST}${NC}"
+  echo -e "${YELLOW}Projects: ${PROJECTS[*]:-none}${NC}"
+  echo ""
+  local args
+  read -ra args <<< "$(build_rsync_args)"
+  rsync "${args[@]}" --dry-run "$CLAUDE_DIR/" "${HOST}:${CLAUDE_DIR}/"
+}
+
+cmd_watch() {
+  load_config
+  if ! command -v fswatch &>/dev/null; then
+    echo -e "${RED}fswatch not found. Install with: brew install fswatch${NC}"
+    exit 1
+  fi
+  echo -e "${CYAN}Watching ~/.claude for changes (push to ${HOST})${NC}"
+  echo -e "${YELLOW}Projects: ${PROJECTS[*]:-none}${NC}"
+  echo "Press Ctrl+C to stop."
+  echo ""
+  fswatch -o "$CLAUDE_DIR" \
+    --exclude='\.claude\.json$' \
+    --exclude='/debug/' \
+    --exclude='/file-history/' \
+    --exclude='/paste-cache/' \
+    --exclude='/cache/' \
+    --exclude='/ide/' | while read -r _; do
+    echo -e "${YELLOW}[$(date +%H:%M:%S)] Change detected, syncing...${NC}"
+    local args
+    read -ra args <<< "$(build_rsync_args)"
+    rsync "${args[@]}" --quiet "$CLAUDE_DIR/" "${HOST}:${CLAUDE_DIR}/" 2>/dev/null || true
+    echo -e "${GREEN}[$(date +%H:%M:%S)] Synced.${NC}"
+  done
+}
+
+cmd_projects() {
+  load_config
+  if [[ ${#PROJECTS[@]} -eq 0 ]]; then
+    echo -e "${YELLOW}No projects configured.${NC}"
+    echo "Add with: csync add <project-name>"
+    echo ""
+    echo "Available projects:"
+    ls "$CLAUDE_DIR/projects/" 2>/dev/null | head -20
+  else
+    echo -e "${CYAN}Synced projects:${NC}"
+    for proj in "${PROJECTS[@]}"; do
+      if [[ -d "$CLAUDE_DIR/projects/$proj" ]]; then
+        echo -e "  ${GREEN}$proj${NC}"
+      else
+        echo -e "  ${RED}$proj (not found locally)${NC}"
+      fi
+    done
+  fi
+}
+
+cmd_add() {
+  local name="$1"
+  load_config
+
+  # Check if project exists
+  if [[ ! -d "$CLAUDE_DIR/projects/$name" ]]; then
+    echo -e "${RED}Project not found: $CLAUDE_DIR/projects/$name${NC}"
+    echo ""
+    echo "Available projects:"
+    ls "$CLAUDE_DIR/projects/" 2>/dev/null
+    exit 1
+  fi
+
+  # Check if already in list
+  for proj in "${PROJECTS[@]}"; do
+    if [[ "$proj" == "$name" ]]; then
+      echo -e "${YELLOW}Already in sync list: $name${NC}"
+      exit 0
+    fi
+  done
+
+  # Add to config
+  sed -i '' "s|^)$|  $name\n)|" "$CONF"
+  echo -e "${GREEN}Added: $name${NC}"
+}
+
+cmd_remove() {
+  local name="$1"
+  load_config
+
+  # Remove from config
+  sed -i '' "/$name/d" "$CONF"
+  echo -e "${GREEN}Removed: $name${NC}"
+}
+
+cmd_init() {
+  if [[ -f "$CONF" ]]; then
+    echo -e "${YELLOW}Config already exists at $CONF${NC}"
+    exit 0
+  fi
+  cat > "$CONF" << 'EOF'
+# csync configuration
+# SSH host from ~/.ssh/config
+HOST=dev
+
+# Projects to sync (path-encoded names from ~/.claude/projects/)
+# Use 'csync add <name>' or edit this file directly
+# List available projects with: ls ~/.claude/projects/
+PROJECTS=(
+)
+EOF
+  echo -e "${GREEN}Created $CONF${NC}"
+  echo "Edit HOST and add projects with: csync add <name>"
+}
+
+# Usage
+usage() {
+  echo "csync - Claude Code config sync"
+  echo ""
+  echo "Usage:"
+  echo "  csync push         Push local → remote"
+  echo "  csync pull         Pull remote → local"
+  echo "  csync status       Dry-run (show what would sync)"
+  echo "  csync watch        Auto-push on file changes"
+  echo "  csync projects     List synced projects"
+  echo "  csync add <name>   Add project to sync list"
+  echo "  csync remove <name> Remove project from sync list"
+  echo "  csync init         Create default config"
+}
+
+# Main
+case "${1:-}" in
+  push)     cmd_push ;;
+  pull)     cmd_pull ;;
+  status)   cmd_status ;;
+  watch)    cmd_watch ;;
+  projects) cmd_projects ;;
+  add)      cmd_add "${2:?Usage: csync add <project-name>}" ;;
+  remove)   cmd_remove "${2:?Usage: csync remove <project-name>}" ;;
+  init)     cmd_init ;;
+  *)        usage ;;
+esac
